@@ -1,0 +1,11 @@
+fastapi
+pydantic
+requests
+streamlit
+uvicorn
+sqlalchemy
+psycopg[binary]
+dotenv
+email-validator
+pwdlib[argon2]
+PyJWT
