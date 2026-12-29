@@ -21,8 +21,7 @@ def create_user(user: User):
         new_user = testdb(
             name=user.name,
             email=user.email,
-            password=hash_password(user.password),
-            is_student=user.is_student
+            password=hash_password(user.password)
         )
         # db.add(new_user) – Adds the object to the session.
         db.add(new_user)
@@ -71,6 +70,14 @@ def get_user(user_id: int, current_user: str = Depends(get_current_user)):
     finally:
         db.close()
 
+#Fix_Here: only the account owner or an admin may update/delete a user
+def is_self_or_admin(db, current_user: str, user_id: int) -> bool:
+    if str(user_id) == str(current_user):
+        return True
+    current = db.query(testdb).filter(testdb.id == int(current_user)).first()
+    return bool(current and current.is_admin)
+
+
 @app.put("/update_user/{user_id}")
 def update_user(updateduser: UpdatedUser, user_id: int, current_user: str = Depends(get_current_user)):
     db = SessionLocal()
@@ -79,6 +86,11 @@ def update_user(updateduser: UpdatedUser, user_id: int, current_user: str = Depe
         if not user:
             raise HTTPException(
                 status_code=404, detail= "User Not Found"
+            )
+        #Fix_Here: block updates when the token user is neither the owner nor an admin
+        if not is_self_or_admin(db, current_user, user_id):
+            raise HTTPException(
+                status_code=403, detail="Not authorized to update this user"
             )
         user.name = updateduser.name
         user.password = hash_password(updateduser.password)
@@ -102,6 +114,11 @@ def delete_user(user_id: int, current_user: str = Depends(get_current_user)):
         if not user:
             raise HTTPException(
                 status_code=404, detail= "User Not Found"
+            )
+        #Fix_Here: block deletes when the token user is neither the owner nor an admin
+        if not is_self_or_admin(db, current_user, user_id):
+            raise HTTPException(
+                status_code=403, detail="Not authorized to delete this user"
             )
 
         db.delete(user)

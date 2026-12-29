@@ -19,6 +19,9 @@ load_dotenv()
 
 password_hash = PasswordHash.recommended()
 SECRET_KEY = os.getenv("SECRET_KEY")
+if not SECRET_KEY:
+    raise RuntimeError("SECRET_KEY is not set. Add SECRET_KEY=<value> to your .env file.")
+
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
 security = HTTPBearer()
@@ -64,6 +67,17 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
                 status_code=401,
                 detail="Invalid token"
             )
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=401, detail="Invalid token")
+        db = SessionLocal()
+        try:
+            #Fix_Here: reject tokens whose user no longer exists
+            if not db.query(testdb).filter(testdb.id == uid).first():
+                raise HTTPException(status_code=401, detail="User no longer exists")
+        finally:
+            db.close()
         return user_id
     except jwt.InvalidTokenError:
         raise HTTPException(
