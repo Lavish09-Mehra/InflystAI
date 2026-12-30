@@ -9,3 +9,4 @@ dotenv
 email-validator
 pwdlib[argon2]
 PyJWT
+yfinance

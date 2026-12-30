@@ -6,7 +6,7 @@ from starlette.types import HTTPExceptionHandler
 from Models.user_model import User, UserResponse, UpdatedUser, LoginUser
 from database.playground import SessionLocal, testdb
 from app.security import hash_password, verify_password, create_access_token, get_current_user, get_admin_user
-
+from app.market_app import market
 app = FastAPI()
 
 @app.get("/")
@@ -161,3 +161,6 @@ def login_user(user: LoginUser):
 
     finally:
         db.close()
+
+
+app.include_router(market)
