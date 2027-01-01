@@ -12,3 +12,6 @@ __pycache__/
 # Virtual environment
 venv/
 .venv/
+
+# Local test script
+test.py
