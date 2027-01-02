@@ -10,6 +10,7 @@
 #        - benchmark/index movement (yfinance, optional)
 #        - relevant financial statements (financial_service)
 #        - relevant news articles (news_service)
+#        - readable article text fetched from the news source URLs
 #   4. Build a strict prompt that forces the LLM to cite evidence IDs.
 #   5. Call the LLM provider (NVIDIA NIM / qwen model).
 #   6. Validate the JSON and drop any claim citing unknown evidence IDs.
@@ -18,6 +19,7 @@
 
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -35,6 +37,7 @@ from app.services import (
     news_service,
     stock_service,
 )
+from app.services.article_fetcher import fetch_article_content
 from app.services.market_service import EUROPE_EXCHANGES, US_EXCHANGES
 from database.playground import Analysis, Company
 
@@ -43,11 +46,14 @@ _llm = NVIDIAProvider()
 _market_provider = YFinanceProvider()
 
 # Bump this when the prompt or validation rules change.
-PROMPT_VERSION = "intelligence-v1"
+PROMPT_VERSION = "intelligence-v2"
 
 # Keep prompts bounded so we never send raw/unlimited data to the model.
 MAX_NEWS_EVIDENCE = 8
 MAX_NEWS_SUMMARY_CHARS = 500
+MAX_ARTICLE_FETCHES = 5
+MAX_ARTICLE_TEXT_CHARS = 1800
+ARTICLE_FETCH_WORKERS = 4
 MAX_FINANCIAL_EVIDENCE = 4
 MAX_FACTORS = 6
 MAX_LIMITATIONS = 8
@@ -463,8 +469,11 @@ def _load_news_evidence(
 ) -> list[dict[str, Any]]:
     """
     Fetch company news for the selected range (news_service expands it by
-    ±2 days). News failures are reported as warnings instead of failing the
-    whole analysis.
+    ±2 days) and download readable text from the top article URLs.
+
+    The LLM API cannot browse links itself, so the backend extracts article
+    page text and includes bounded excerpts in the evidence package. Fetch
+    failures are reported as warnings and fall back to title/summary.
     """
     try:
         result = news_service.get_news(
@@ -481,29 +490,97 @@ def _load_news_evidence(
     for warning in result.get("warnings") or []:
         warnings.append(f"news: {warning}")
 
+    articles = result.get("articles", [])[:MAX_NEWS_EVIDENCE]
+    if not articles:
+        return []
+
+    # Fetch a limited number of article pages in parallel so analysis latency
+    # stays bounded even if a news site is slow.
+    fetch_results: dict[int, dict[str, Any]] = {}
+    to_fetch = articles[:MAX_ARTICLE_FETCHES]
+
+    if to_fetch:
+        worker_count = min(ARTICLE_FETCH_WORKERS, len(to_fetch))
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futures = {
+                index: pool.submit(
+                    fetch_article_content,
+                    article.get("url"),
+                    MAX_ARTICLE_TEXT_CHARS,
+                )
+                for index, article in enumerate(to_fetch)
+            }
+            for index, future in futures.items():
+                try:
+                    fetch_results[index] = future.result()
+                except Exception as exc:  # Defensive: keep other articles
+                    fetch_results[index] = {
+                        "ok": False,
+                        "text": "",
+                        "error": str(exc),
+                    }
+
     evidence_items: list[dict[str, Any]] = []
-    for index, article in enumerate(result.get("articles", []), start=1):
-        if index > MAX_NEWS_EVIDENCE:
-            break
+    failed_fetches: list[str] = []
+
+    for index, article in enumerate(articles):
+        evidence_id = f"news_{index + 1}"
+        title = article.get("title") or "Untitled article"
 
         summary = (article.get("summary") or "").strip()
         if len(summary) > MAX_NEWS_SUMMARY_CHARS:
             summary = summary[:MAX_NEWS_SUMMARY_CHARS].rstrip() + "..."
 
+        article_text: str | None = None
+        content_note: str | None = None
+
+        if index < MAX_ARTICLE_FETCHES:
+            fetched = fetch_results.get(index) or {}
+            if fetched.get("ok") and fetched.get("text"):
+                article_text = str(fetched["text"]).strip()
+                content_note = (
+                    "Extracted by the backend from the article URL."
+                )
+            else:
+                error = fetched.get("error") or "no readable text"
+                content_note = (
+                    f"Full article text unavailable ({error}); "
+                    "rely on title and summary only."
+                )
+                failed_fetches.append(f"{evidence_id}: {error}")
+        else:
+            content_note = (
+                "Full article text not fetched for this item; "
+                "rely on title and summary only."
+            )
+
+        facts: dict[str, Any] = {
+            "title": title,
+            "publisher": article.get("publisher"),
+            "published_at": article.get("published_at"),
+            "summary": summary or None,
+            "url": article.get("url"),
+            "provider": article.get("provider"),
+            "article_text": article_text,
+            "article_content_note": content_note,
+        }
+
         evidence_items.append(
             {
-                "id": f"news_{index}",
+                "id": evidence_id,
                 "type": "news_article",
-                "title": article.get("title") or "Untitled article",
-                "facts": {
-                    "title": article.get("title"),
-                    "publisher": article.get("publisher"),
-                    "published_at": article.get("published_at"),
-                    "summary": summary or None,
-                    "url": article.get("url"),
-                    "provider": article.get("provider"),
-                },
+                "title": title,
+                "facts": facts,
             }
+        )
+
+    if failed_fetches:
+        warning_list = "; ".join(failed_fetches[:3])
+        if len(failed_fetches) > 3:
+            warning_list += f"; +{len(failed_fetches) - 3} more"
+        warnings.append(
+            f"article fetch: {len(failed_fetches)} page(s) could not be "
+            f"read ({warning_list})"
         )
 
     return evidence_items
@@ -533,6 +610,7 @@ def _build_sources(evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "published_at": facts.get("published_at"),
                     "url": facts.get("url"),
                     "provider": facts.get("provider"),
+                    "content_fetched": bool(facts.get("article_text")),
                 }
             )
         elif item["type"] == "confirmed_fact":
@@ -583,11 +661,11 @@ Rules:
    - Observed market data: stock and benchmark price movements.
    - Possible explanations: interpretations supported by timing and evidence, never proven causation.
 4. News articles coinciding with a price move do NOT prove the article caused it. Use cautious wording such as "coincided with", "may be related to", or "is consistent with".
-5. If the evidence is insufficient to identify a cause, say so explicitly in the summary and limitations.
-6. Be concise and factual. Mention the stock's percentage move and the benchmark comparison when available.
-7. Length limits: summary at most 120 words; at most 4 possible_factors; each explanation at most 45 words; at most 4 limitations, each at most 25 words. This keeps the JSON complete and valid.
-8. Return ONLY valid JSON (no markdown fences, no extra text) with exactly this structure:
-9. Do some research on the links of an articles properly.
+5. Each news evidence item may include `article_text`, which the backend extracted from the article's source URL. Use that supplied text as article content when present. Do not claim to have browsed the web beyond the supplied excerpts.
+6. If the evidence is insufficient to identify a cause, say so explicitly in the summary and limitations.
+7. Be concise and factual. Mention the stock's percentage move and the benchmark comparison when available.
+8. Length limits: summary at most 120 words; at most 4 possible_factors; each explanation at most 45 words; at most 4 limitations, each at most 25 words. This keeps the JSON complete and valid.
+9. Return ONLY valid JSON (no markdown fences, no extra text) with exactly this structure:
 {
   "summary": "short overall explanation",
   "possible_factors": [
@@ -882,7 +960,12 @@ def get_analysis(
     company = company_service.resolve_company(db, query)
 
     cached = get_cached_analysis(db, company.symbol, start, end)
-    if cached is not None and not force_refresh and is_analysis_fresh(cached):
+    if (
+        cached is not None
+        and not force_refresh
+        and cached.prompt_version == PROMPT_VERSION
+        and is_analysis_fresh(cached)
+    ):
         return _row_to_dict(
             cached,
             company,
