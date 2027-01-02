@@ -187,6 +187,32 @@ def search_companies(db: Session, query: str, limit: int = 10) -> list[Company]:
     return find_by_name(db, query)[:limit]
 
 
+def search_companies_with_fallback(
+    db: Session,
+    query: str,
+    limit: int = 10,
+) -> tuple[list[Company], str]:
+    """
+    Search local DB first; if nothing matches, try the market data provider.
+
+    Returns (companies, source_name):
+      - source_name is "local_db" when results came from PostgreSQL.
+      - source_name is "provider" when a company was resolved from yfinance.
+    Provider failures bubble up as HTTPException(502) from
+    fetch_profile_from_provider, same as resolve_company.
+    """
+    local_matches = search_companies(db, query, limit)
+    if local_matches:
+        return local_matches, "local_db"
+
+    data = fetch_profile_from_provider(query)
+    if not data:
+        return [], "none"
+
+    company = upsert_company(db, data)
+    return [company], "provider"
+
+
 # ----------------------------------------------------------------------------
 # 8. refresh_if_stale(db: Session, company: Company, max_age_days: int = 7)
 # ----------------------------------------------------------------------------
