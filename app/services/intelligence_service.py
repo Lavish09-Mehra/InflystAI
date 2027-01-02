@@ -587,6 +587,7 @@ Rules:
 6. Be concise and factual. Mention the stock's percentage move and the benchmark comparison when available.
 7. Length limits: summary at most 120 words; at most 4 possible_factors; each explanation at most 45 words; at most 4 limitations, each at most 25 words. This keeps the JSON complete and valid.
 8. Return ONLY valid JSON (no markdown fences, no extra text) with exactly this structure:
+9. Do some research on the links of an articles properly.
 {
   "summary": "short overall explanation",
   "possible_factors": [
