@@ -38,7 +38,7 @@ from app.services import (
     stock_service,
 )
 from app.services.article_fetcher import fetch_article_content
-from app.services.market_service import EUROPE_EXCHANGES, US_EXCHANGES
+from app.services.exchange_groups import EUROPE_EXCHANGES, US_EXCHANGES
 from database.playground import Analysis, Company
 
 # Shared provider instances, same pattern as the other service files.

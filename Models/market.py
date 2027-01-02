@@ -29,6 +29,31 @@ class MarketRequest(BaseModel):
         default=None,
         description="End date for a custom range (YYYY-MM-DD)",
     )
+    include_financials: bool = Field(
+        default=True,
+        description=(
+            "Include income, cash-flow and balance-sheet statements. "
+            "Set false for a faster chart-only response."
+        ),
+    )
+    include_news: bool = Field(
+        default=True,
+        description="Include company news for the selected period.",
+    )
+    include_analysis: bool = Field(
+        default=False,
+        description=(
+            "Include the AI-generated explanation. This is slower and calls "
+            "the LLM, so enable it when the user requests analysis."
+        ),
+    )
+    force_refresh_analysis: bool = Field(
+        default=False,
+        description=(
+            "Regenerate the AI analysis even if a cached analysis exists. "
+            "Only used when include_analysis is true."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_timeline(self):

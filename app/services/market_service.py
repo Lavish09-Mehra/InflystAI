@@ -2,8 +2,14 @@
 # market_service.py
 # Orchestrator for POST /market.
 # It does not talk to providers or do heavy calculations itself.
-# It calls company_service, stock_service and market_watch_service in order
-# and combines their results into one dashboard response.
+# It calls the service files and combines their results into one dashboard
+# response:
+#   - company_service      -> company profile
+#   - stock_service        -> candles + quote
+#   - market_watch_service -> top gainers/losers
+#   - financial_service    -> income / cash-flow / balance-sheet statements
+#   - news_service         -> company news for the selected period
+#   - intelligence_service -> optional AI explanation with sources
 # ============================================================================
 
 from datetime import date
@@ -13,41 +19,27 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from Models.market import MarketRequest
-from app.services import company_service, market_watch_service, stock_service
+from app.services import (
+    company_service,
+    financial_service,
+    intelligence_service,
+    market_watch_service,
+    news_service,
+    stock_service,
+)
+from app.services.exchange_groups import (
+    EUROPE_EXCHANGES,
+    INDIA_EXCHANGES,
+    US_EXCHANGES,
+)
 from database.playground import Company
+
 
 # ----------------------------------------------------------------------------
 # Exchange groups: used to pick the correct Market Watch universe.
-# These are display names stored in companies.exchange (see yfinance_provider).
+# Defined in exchange_groups.py so services can share them without a
+# circular import back into this orchestrator.
 # ----------------------------------------------------------------------------
-INDIA_EXCHANGES = {"NSE", "BSE"}
-
-US_EXCHANGES = {
-    "NYSE",
-    "NASDAQ",
-    "NYSE American",
-    "NYSE Arca",
-}
-
-EUROPE_EXCHANGES = {
-    "LSE",
-    "XETRA",
-    "Frankfurt",
-    "Euronext Paris",
-    "Euronext Amsterdam",
-    "Euronext Brussels",
-    "Euronext Lisbon",
-    "Borsa Italiana",
-    "BME Madrid",
-    "Nasdaq Stockholm",
-    "Oslo Bors",
-    "Nasdaq Copenhagen",
-    "Nasdaq Helsinki",
-    "SIX Swiss",
-    "Wiener Borse",
-    "Warsaw",
-    "Athens",
-}
 
 
 # ----------------------------------------------------------------------------
@@ -129,6 +121,63 @@ def serialize_candles(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 # ----------------------------------------------------------------------------
+# Helper: financial statements section
+# ----------------------------------------------------------------------------
+FINANCIAL_SECTIONS = [
+    ("income", "quarterly"),
+    ("income", "annual"),
+    ("cash_flow", "quarterly"),
+    ("cash_flow", "annual"),
+    ("balance_sheet", "quarterly"),
+    ("balance_sheet", "annual"),
+]
+
+
+def build_financials_section(
+    db: Session,
+    company: Company,
+    limit: int = 8,
+) -> tuple[dict[str, Any], list[str]]:
+    """
+    Load all statement types/periods for the dashboard financial tabs.
+
+    Each statement is wrapped separately so one missing statement (for example
+    a company with no quarterly balance sheet) does not break the other tabs.
+    Returns (financials, errors).
+    """
+    financials: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+
+    for statement_type, period_type in FINANCIAL_SECTIONS:
+        financials.setdefault(statement_type, {})
+        try:
+            result = financial_service.get_financials(
+                db,
+                company.symbol,
+                statement_type=statement_type,
+                period_type=period_type,
+                limit=limit,
+            )
+        except HTTPException as exc:
+            financials[statement_type][period_type] = None
+            errors.append(
+                f"{statement_type}/{period_type}: {exc.detail}"
+            )
+            continue
+
+        # Keep the response compact: the frontend only needs the statements
+        # and the cache/source metadata for each section.
+        financials[statement_type][period_type] = {
+            "statements": result.get("statements", []),
+            "from_cache": result.get("from_cache", False),
+            "source": result.get("source"),
+            "as_of": result.get("as_of"),
+        }
+
+    return financials, errors
+
+
+# ----------------------------------------------------------------------------
 # Main function: build_market_dashboard(db, payload)
 # ----------------------------------------------------------------------------
 def build_market_dashboard(
@@ -145,7 +194,13 @@ def build_market_dashboard(
       4. Build the latest quote from those same candles.
       5. Pick the Market Watch universe for the company's exchange.
       6. Load Market Watch gainers/losers for the same date range.
-      7. Return one JSON-friendly dictionary for the frontend.
+      7. Load financial statements (unless include_financials is false).
+      8. Load news for the selected period (unless include_news is false).
+      9. Optionally generate AI analysis (only when include_analysis is true).
+     10. Return one JSON-friendly dictionary for the frontend.
+
+    Sections 6-9 are isolated: a failure in one section is reported in its
+    own `*_error` field and does not break the chart or the rest of the page.
     """
     # 1. Company resolution.
     # This may raise HTTPException 404/409/422/502; let FastAPI return those.
@@ -182,7 +237,44 @@ def build_market_dashboard(
         market_watch = None
         market_watch_error = str(exc.detail)
 
-    # 7. Combined response.
+    # 7. Financial statements for the dashboard tabs.
+    financials: dict[str, Any] | None = None
+    financials_errors: list[str] = []
+    if payload.include_financials:
+        financials, financials_errors = build_financials_section(
+            db, company
+        )
+
+    # 8. News for the selected period.
+    news: dict[str, Any] | None = None
+    news_error: str | None = None
+    if payload.include_news:
+        try:
+            news = news_service.get_news(
+                db, company.symbol, start_date, end_date
+            )
+        except HTTPException as exc:
+            news = None
+            news_error = str(exc.detail)
+
+    # 9. Optional AI explanation. Disabled by default because it is slower and
+    # calls the LLM; the frontend enables it when the user asks for analysis.
+    analysis: dict[str, Any] | None = None
+    analysis_error: str | None = None
+    if payload.include_analysis:
+        try:
+            analysis = intelligence_service.get_analysis(
+                db,
+                company.symbol,
+                start_date,
+                end_date,
+                force_refresh=payload.force_refresh_analysis,
+            )
+        except HTTPException as exc:
+            analysis = None
+            analysis_error = str(exc.detail)
+
+    # 10. Combined response.
     return {
         "query": payload.query,
         "company": company_to_dict(company),
@@ -195,6 +287,12 @@ def build_market_dashboard(
         "chart": serialize_candles(history),
         "market_watch": market_watch,
         "market_watch_error": market_watch_error,
+        "financials": financials,
+        "financials_errors": financials_errors,
+        "news": news,
+        "news_error": news_error,
+        "analysis": analysis,
+        "analysis_error": analysis_error,
         "data_mode": "delayed",  # yfinance is delayed, not real-time
         "source": company.source or "yfinance",
         "as_of": quote["as_of"] if quote else None,
