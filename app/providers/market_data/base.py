@@ -33,3 +33,21 @@ class MarketDataProvider(ABC):
         Raises ProviderError on network/provider failures.
         """
 
+    @abstractmethod
+    def get_financials(
+        self,
+        symbol: str,
+        statement_type: str,
+        period_type: str,
+    ) -> list[dict[str, Any]]:
+        """Return normalized financial statements for a symbol.
+
+        statement_type: "income", "cash_flow" or "balance_sheet".
+        period_type: "annual" or "quarterly".
+
+        Each record is a dict with keys:
+        period_end (datetime.date), reported_at (datetime.date | None),
+        currency (str | None), data (dict of metric -> float | None).
+        Returns an empty list when no statements are available.
+        Raises ProviderError on network/provider failures.
+        """

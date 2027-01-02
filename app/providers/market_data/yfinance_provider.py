@@ -1,6 +1,6 @@
 import math
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import yfinance as yf
@@ -42,6 +42,50 @@ EXCHANGE_INFO: dict[str, tuple[str, str, int]] = {
 }
 
 UNKNOWN_EXCHANGE_PRIORITY = 90
+
+# yfinance DataFrame attribute to read for each statement/period combination.
+# Annual and quarterly statements are separate pandas DataFrames in yfinance.
+STATEMENT_ATTRS: dict[tuple[str, str], str] = {
+    ("income", "annual"): "income_stmt",
+    ("income", "quarterly"): "quarterly_income_stmt",
+    ("cash_flow", "annual"): "cashflow",
+    ("cash_flow", "quarterly"): "quarterly_cashflow",
+    ("balance_sheet", "annual"): "balance_sheet",
+    ("balance_sheet", "quarterly"): "quarterly_balance_sheet",
+}
+
+# Our response field name -> possible yfinance row names (first match wins).
+# yfinance row names vary slightly between companies and versions, so we keep
+# a fallback list for fields that may be named differently.
+STATEMENT_FIELDS: dict[str, dict[str, tuple[str, ...]]] = {
+    "income": {
+        "revenue": ("Total Revenue", "Operating Revenue"),
+        "gross_profit": ("Gross Profit",),
+        "operating_income": ("Operating Income",),
+        "net_income": ("Net Income", "Net Income Common Stockholders"),
+        "eps": ("Diluted EPS", "Basic EPS"),
+    },
+    "cash_flow": {
+        "operating_cash_flow": ("Operating Cash Flow",),
+        "investing_cash_flow": ("Investing Cash Flow",),
+        "financing_cash_flow": ("Financing Cash Flow",),
+        "free_cash_flow": ("Free Cash Flow",),
+        "capital_expenditure": ("Capital Expenditure",),
+    },
+    "balance_sheet": {
+        "total_assets": ("Total Assets",),
+        "total_liabilities": (
+            "Total Liabilities Net Minority Interest",
+            "Total Liabilities",
+        ),
+        "shareholders_equity": ("Stockholders Equity", "Common Stock Equity"),
+        "cash_and_equivalents": (
+            "Cash And Cash Equivalents",
+            "Cash Cash Equivalents And Short Term Investments",
+        ),
+        "total_debt": ("Total Debt",),
+    },
+}
 
 
 class YFinanceProvider(MarketDataProvider):
@@ -138,6 +182,124 @@ class YFinanceProvider(MarketDataProvider):
 
         candles.sort(key=lambda candle: candle["date"])
         return candles
+
+    def get_financials(
+        self,
+        symbol: str,
+        statement_type: str,
+        period_type: str,
+    ) -> list[dict[str, Any]]:
+        """Fetch annual or quarterly financial statements from yfinance.
+
+        yfinance returns each statement as a pandas DataFrame:
+          - rows are metric names (for example "Total Revenue")
+          - columns are reporting period end dates
+        We convert that into a list of simple dicts that can be stored in
+        our `financial_statements` table (JSONB `data` column).
+        """
+        attr = STATEMENT_ATTRS.get((statement_type, period_type))
+        if attr is None:
+            raise ProviderError(
+                f"Unsupported financial statement type: {statement_type}/{period_type}"
+            )
+
+        fields = STATEMENT_FIELDS[statement_type]
+
+        try:
+            ticker = yf.Ticker(symbol)
+            # Accessing the attribute triggers yfinance's lazy download.
+            frame = getattr(ticker, attr)
+        except Exception as exc:
+            raise ProviderError(
+                f"yfinance financials failed for {symbol}: {exc}"
+            ) from exc
+
+        if frame is None or frame.empty:
+            return []
+
+        # Currency is best-effort; if info fails, the service falls back to
+        # the company's stored currency (or INR).
+        currency: str | None = None
+        try:
+            info = ticker.info or {}
+            currency = info.get("financialCurrency") or info.get("currency")
+        except Exception:
+            currency = None
+
+        # Build a lowercase row-name lookup once, so matching metric aliases
+        # is fast and case-insensitive.
+        index_lookup = {
+            str(index).strip().lower(): index for index in frame.index
+        }
+
+        statements: list[dict[str, Any]] = []
+        for column in frame.columns:
+            period_end = self._coerce_date(column)
+            if period_end is None:
+                continue
+
+            data: dict[str, float | None] = {}
+            for field_name, candidates in fields.items():
+                data[field_name] = self._statement_value(
+                    frame, index_lookup, column, candidates
+                )
+
+            # Do not keep a period that has no usable metrics at all.
+            if all(value is None for value in data.values()):
+                continue
+
+            statements.append(
+                {
+                    "period_end": period_end,
+                    "reported_at": None,  # yfinance does not expose filing date
+                    "currency": currency,
+                    "data": data,
+                }
+            )
+
+        # Newest period first.
+        statements.sort(key=lambda item: item["period_end"], reverse=True)
+        return statements
+
+    @staticmethod
+    def _statement_value(
+        frame: Any,
+        index_lookup: dict[str, Any],
+        column: Any,
+        candidates: tuple[str, ...],
+    ) -> float | None:
+        """Return the first valid numeric value for a metric, or None."""
+        for candidate in candidates:
+            actual_index = index_lookup.get(candidate.strip().lower())
+            if actual_index is None:
+                continue
+
+            try:
+                raw_value = frame.at[actual_index, column]
+                if raw_value is None:
+                    continue
+                value = float(raw_value)
+            except (TypeError, ValueError):
+                continue
+
+            # yfinance often uses NaN for missing values.
+            if math.isnan(value) or math.isinf(value):
+                continue
+            return value
+
+        return None
+
+    @staticmethod
+    def _coerce_date(value: Any) -> date | None:
+        """Convert a DataFrame column label (Timestamp/string) to a date."""
+        try:
+            if isinstance(value, datetime):
+                return value.date()
+            if isinstance(value, date):
+                return value
+            return date.fromisoformat(str(value)[:10])
+        except (TypeError, ValueError):
+            return None
 
     def _search_equities(self, query: str) -> list[dict[str, Any]]:
         search = yf.Search(query, max_results=10)
